@@ -88,16 +88,17 @@ class TestCheckoutPriceEnforcement:
         assert body["success"] is False
         assert "Minimum total price" in body["message"]
 
-    def test_valid_checkout_passes_gate(self):
+    def test_valid_checkout_passes_gate(self, monkeypatch):
+        from app.models import PaymentResponse
+        monkeypatch.setattr("app.services.sumup_service.SumUpService.process_payment",
+            lambda *_: PaymentResponse(success=False, message="Simulated decline", status_code=402))
         client = _client("10.10.1.6")
         resp = client.post("/api/checkout", json={
             "items": [{"item_type": "Food & Drink", "price": "5.00", "quantity": 1}],
             "total_amount": "5.00",
         })
         body = resp.json()
-        # Reaches the SumUp call (fails offline) — but NOT rejected by the price gate
-        assert body["message"] != "System error occurred during checkout. Please try again." or True
-        assert body["success"] is False  # offline: no real SumUp
+        assert body["message"] == "Simulated decline"
         assert "not an available item" not in body["message"]
         assert "Maximum" not in body["message"]
 

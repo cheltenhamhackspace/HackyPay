@@ -8,10 +8,6 @@ class HackyPayApp {
         // Screen state machine: 'items' | 'cart' | 'payment' | 'done'
         this.currentScreen = 'items';
 
-        // Checkout run tracking. Each checkout bumps _checkoutRunId; any
-        // escape from the PAYMENT screen bumps it again, which makes every
-        // in-flight polling loop bail on its next tick (no stranded timers,
-        // no double-submit).
         this._checkoutActive = false;
         this._checkoutRunId = 0;
         this._doneTimer = null;
@@ -21,6 +17,13 @@ class HackyPayApp {
         this.loadItemTypes();
         this.checkSystemHealth();
         this.verifyBrandFont();
+        const saved = localStorage.getItem('hackypay.payment');
+        if (saved) {
+            const request = JSON.parse(saved);
+            this.cart = request.items;
+            this.updateCartDisplay();
+            this._trackPayment(request, false);
+        }
 
         this.log('System initialized');
     }
@@ -151,7 +154,6 @@ class HackyPayApp {
                     this.closeModal();
                 }
             } else if (this.currentScreen === 'payment' && e.key === 'Escape') {
-                // Escape/interrupt safety: leave PAYMENT cleanly, cart kept
                 this.cancelCheckout();
             } else if (this.currentScreen === 'done' && (e.key === 'Enter' || e.key === ' ')) {
                 this.finishDone();
@@ -163,11 +165,7 @@ class HackyPayApp {
     // Screen state machine
     // ------------------------------------------------------------
     showScreen(name) {
-        // Escape/interrupt safety: leaving PAYMENT while a checkout is in
-        // flight aborts the polling run cleanly (cart is always kept).
-        if (this.currentScreen === 'payment' && name !== 'payment' && this._checkoutActive) {
-            this._abortCheckout('Cancelled — cart kept. You can change items and try again.');
-        }
+        if (this.currentScreen === 'payment' && this._checkoutActive) return;
 
         // Leaving DONE stops the auto-return countdown
         if (this.currentScreen === 'done' && name !== 'done') {
@@ -458,9 +456,6 @@ class HackyPayApp {
     }
 
     // ------------------------------------------------------------
-    // Checkout flow — run-token guarded so escapes/cancels stop
-    // every polling loop cleanly and checkout can never double-submit
-    // ------------------------------------------------------------
     async processCheckout() {
         if (this._checkoutActive) {
             return; // never double-submit
@@ -471,7 +466,8 @@ class HackyPayApp {
             return;
         }
 
-        const total = this.cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+        const total = this.cart.reduce((sum, item) =>
+            sum + Math.round(item.price * 100) * item.quantity, 0) / 100;
         const minTotal = this.settings?.min_price || 1.00;
         const maxTotal = this.settings?.max_price || 49.99;
 
@@ -485,169 +481,86 @@ class HackyPayApp {
             return;
         }
 
-        const checkoutRequest = {
+        // getRandomValues works on Pi kiosks served over a LAN HTTP connection.
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 15) | 64;
+        bytes[8] = (bytes[8] & 63) | 128;
+        const request = {
+            attempt_id: Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''),
             items: this.cart,
-            total_amount: total,
-            description: `Self Checkout: ${this.cart.map(item =>
-                `${item.item_type} (£${item.price.toFixed(2)})`
-            ).join(', ')}`
+            total_amount: total
         };
-
-        this._checkoutActive = true;
-        const runId = ++this._checkoutRunId;
-
-        this.showScreen('payment');
-        this._setPaymentPhase('waiting');
-        this.payTotal.textContent = `£${total.toFixed(2)}`;
-        this.payItemCount.textContent = this._itemCountText(this.cart.length);
-        this._setPayStatus('Contacting card reader...');
-        this.log(`Processing payment for £${total.toFixed(2)}`);
-
         try {
-            const response = await fetch(`${this.apiBaseUrl}/checkout`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(checkoutRequest)
-            });
-
-            const result = await response.json();
-
-            if (runId !== this._checkoutRunId) {
-                return; // aborted while awaiting the response
-            }
-
-            if (!result.success) {
-                this.log(`Payment failed: ${result.message}`, 'error');
-                this._finishCheckout(false, null, result.message || 'request rejected');
-                return;
-            }
-
-            this._setPayStatus('Sent to reader — follow the prompts...');
-            this.setStatus('Checkout sent to card reader');
-
-            await this._pollReaderForPayment(result.client_transaction_id, runId);
-
-        } catch (error) {
-            if (runId !== this._checkoutRunId) {
-                return; // aborted while awaiting the response
-            }
-            this.log(`Payment error: ${error.message}`, 'error');
-            console.error('Checkout error:', error);
-            this._finishCheckout(false, null, 'ERROR');
-        }
-    }
-
-    async _pollReaderForPayment(clientTransactionId, runId) {
-        const POLL_INTERVAL = 2000;
-        const MAX_POLLS = 60;
-        const STATE_MESSAGES = {
-            'IDLE':               'Reader ready — preparing...',
-            'SELECTING_TIP':      'Select tip amount on reader',
-            'WAITING_FOR_CARD':   'Tap or insert your card',
-            'WAITING_FOR_PIN':    'Enter your PIN on the reader',
-            'WAITING_FOR_SIGNATURE': 'Sign on the reader',
-            'UPDATING_FIRMWARE':  'Reader updating — please wait...',
-            'UNKNOWN':            'Contacting reader...',
-            'OFFLINE':            'Reader offline — check connection',
-        };
-
-        // A stale run id means the user escaped/cancelled: stop polling.
-        const aborted = () => runId !== this._checkoutRunId;
-
-        let wasInPayment = false;
-
-        for (let i = 0; i < MAX_POLLS; i++) {
-            await this._sleep(POLL_INTERVAL);
-            if (aborted()) return;
-
-            try {
-                const resp = await fetch(`${this.apiBaseUrl}/reader/status`);
-                const status = await resp.json();
-                if (aborted()) return;
-
-                if (!status.online) {
-                    this._setPayStatus('Reader offline — check the device');
-                    continue;
-                }
-
-                const state = status.state || 'IDLE';
-
-                const msg = STATE_MESSAGES[state] || `Reader: ${state}`;
-                this._setPayStatus(msg);
-                this.setStatus(msg);
-
-                if (state === 'WAITING_FOR_CARD' || state === 'WAITING_FOR_PIN' ||
-                    state === 'WAITING_FOR_SIGNATURE' || state === 'SELECTING_TIP') {
-                    wasInPayment = true;
-                }
-
-                if (wasInPayment && state === 'IDLE') {
-                    break;
-                }
-
-            } catch {
-                this._setPayStatus('Checking reader status...');
-            }
-        }
-
-        if (aborted()) return;
-        this._setPayStatus('Checking payment result...');
-
-        if (!clientTransactionId) {
-            this._setPayStatus('Processing complete — check the reader');
-            await this._sleep(4000);
-            if (aborted()) return;
-            this._finishCheckout(true, null, 'Processing complete');
+            localStorage.setItem('hackypay.payment', JSON.stringify(request));
+        } catch {
+            this.showToast('Cannot save checkout. Ask for assistance.', 'error');
             return;
         }
+        await this._trackPayment(request, true);
+    }
 
-        for (let attempt = 0; attempt < 6; attempt++) {
-            await this._sleep(2000);
-            if (aborted()) return;
-
+    async _trackPayment(request, submit) {
+        this._checkoutActive = true;
+        const run = ++this._checkoutRunId;
+        this.paymentUrl = this.apiBaseUrl + '/checkout/' + request.attempt_id;
+        this.showScreen('payment');
+        this._setPaymentPhase('waiting');
+        this.payCancelBtn.disabled = true;
+        this.payTotal.textContent = '£' + request.total_amount.toFixed(2);
+        this.payItemCount.textContent = this._itemCountText(this.cart.length);
+        this._setPayStatus('Checking payment…');
+        if (submit) {
             try {
-                const resp = await fetch(
-                    `${this.apiBaseUrl}/transaction/${clientTransactionId}/status`
-                );
-                const tx = await resp.json();
-                if (aborted()) return;
-
-                if (tx.found && tx.status === 'SUCCESSFUL') {
-                    this._finishCheckout(true, tx.transaction_id, 'Payment successful!');
+                const response = await fetch(this.apiBaseUrl + '/checkout', {
+                    method: 'POST', signal: AbortSignal.timeout(30000),
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(request)
+                });
+                const result = await response.json();
+                if (response.status === 422 || response.status === 429 ||
+                    (!result.attempt_id && [400, 409].includes(result.status_code))) {
+                    this._finishCheckout(false, null, result.message || 'Checkout rejected');
                     return;
                 }
-
-                if (tx.found && ['FAILED', 'CANCELLED', 'REFUNDED', 'CHARGE_BACK'].includes(tx.status)) {
-                    this._finishCheckout(false, null, tx.status);
-                    return;
-                }
-
-                if (tx.status === 'NOT_FOUND') {
-                    this._setPayStatus('Transaction cancelled — no payment taken');
-                    await this._sleep(2000);
-                    if (aborted()) return;
-                    this._finishCheckout(false, null, 'UNVERIFIED');
-                    return;
-                }
-
-                if (tx.status === 'UNKNOWN') {
-                    this._setPayStatus('Cannot verify — check the reader screen');
-                    await this._sleep(2000);
-                    if (aborted()) return;
-                    this._finishCheckout(false, null, 'UNVERIFIED');
-                    return;
-                }
-
-                this._setPayStatus('Waiting for confirmation...');
             } catch {
-                this._setPayStatus('Checking result...');
+                // The backend may already have submitted the payment. Only query it.
             }
         }
 
-        this._finishCheckout(false, null, 'CANCELLED');
+        const warning = 'Payment unverified. Do not pay again. Ask for assistance.';
+        for (let count = 0; run === this._checkoutRunId && this._checkoutActive; count++) {
+            try {
+                const response = await fetch(this.paymentUrl + '/check', {
+                    method: 'POST', signal: AbortSignal.timeout(15000)
+                });
+                if (!response.ok) throw new Error('Check failed');
+                const result = await response.json();
+                if (run !== this._checkoutRunId) return;
+                if (result.state === 'SUCCESSFUL' && result.transaction_id) {
+                    this._finishCheckout(true, result.transaction_id, 'Payment successful!');
+                    return;
+                }
+                if (['FAILED', 'CANCELLED', 'REFUNDED', 'CHARGE_BACK'].includes(result.state)) {
+                    this._finishCheckout(false, null, result.reason || result.state);
+                    return;
+                }
+                this.payCancelBtn.disabled = result.state !== 'PENDING';
+                if (count >= 40 || result.state === 'UNVERIFIED') {
+                    this._setPayStatus(warning);
+                } else if (result.state === 'CANCELLING') {
+                    this._setPayStatus('Cancellation requested. Checking payment…');
+                } else {
+                    this._setPayStatus('Follow the prompts on the card reader');
+                }
+            } catch {
+                this._setPayStatus(warning);
+            }
+            await this._sleep(count >= 40 ? 10000 : 2500);
+        }
     }
 
     _finishCheckout(success, transactionId, message) {
+        localStorage.removeItem('hackypay.payment');
         this._checkoutActive = false;
         this._resetCheckoutButton();
 
@@ -668,25 +581,10 @@ class HackyPayApp {
             return;
         }
 
-        // Failure paths keep the cart (existing semantics)
-        const status = (message || '').toUpperCase();
-        let failureMessage;
-
-        if (status === 'CANCELLED') {
-            this.log('Transaction cancelled by user', 'info');
-            failureMessage = 'Cancelled — no payment taken. Your cart is kept.';
-        } else if (status === 'UNVERIFIED') {
-            this.log('Could not verify payment result', 'info');
-            failureMessage = 'Could not verify the payment result. Check the reader screen.';
-        } else if (status === 'ERROR') {
-            this.log('Payment error — please try again', 'error');
-            failureMessage = 'Payment failed — please try again. Your cart is kept.';
-        } else {
-            this.log(`Payment failed: ${message}`, 'error');
-            const reason = message.replace(/\.\s*$/, '');
-            failureMessage = `Declined — ${reason}. Your cart is kept — you can try again.`;
-        }
-
+        const failureMessage = message === 'CANCELLED'
+            ? 'Payment cancelled. Your cart is kept.'
+            : (message || 'Payment unsuccessful') + ' Your cart is kept.';
+        this.log(failureMessage, 'info');
         this.setStatus(failureMessage);
         this._setPaymentPhase('failed', failureMessage);
     }
@@ -712,12 +610,20 @@ class HackyPayApp {
         this.payStatus.textContent = text;
     }
 
-    cancelCheckout() {
-        if (this.currentScreen !== 'payment') {
+    async cancelCheckout() {
+        if (this.currentScreen !== 'payment') return;
+        if (!this._checkoutActive) {
+            this.showScreen('items');
             return;
         }
-        // showScreen aborts the in-flight run (cart kept) when active
-        this.showScreen('items');
+        if (this.payCancelBtn.disabled) return;
+        this.payCancelBtn.disabled = true;
+        this._setPayStatus('Requesting cancellation…');
+        try {
+            await fetch(this.paymentUrl + '/cancel', { method: 'POST', signal: AbortSignal.timeout(15000) });
+        } catch {
+            // Polling continues until we know the outcome.
+        }
     }
 
     retryCheckout() {
@@ -725,19 +631,6 @@ class HackyPayApp {
         this.processCheckout();
     }
 
-    _abortCheckout(message) {
-        // Invalidate any in-flight polling loops; they stop on their next tick
-        this._checkoutRunId += 1;
-        this._checkoutActive = false;
-        this._resetCheckoutButton();
-        this.log('Checkout cancelled by user', 'info');
-        if (message) {
-            this.showToast(message);
-            this.setStatus(message);
-        }
-    }
-
-    // ------------------------------------------------------------
     // Done screen — success moment, 5s countdown auto-return
     // ------------------------------------------------------------
     _showDone(amount) {

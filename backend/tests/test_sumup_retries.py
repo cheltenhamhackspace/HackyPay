@@ -93,14 +93,14 @@ class TestCheckoutRetries:
         assert result.success is False
         assert service.session.calls == 1
 
-    def test_5xx_retried_then_success(self, service):
+    def test_5xx_never_retried(self, service):
         service.session = ScriptedSession([
             FakeResponse(503, {}),
             FakeResponse(201, {"data": {"client_transaction_id": "tx-123"}}),
         ])
         result = service.process_payment(_checkout_request())
-        assert result.success is True
-        assert service.session.calls == 2
+        assert result.success is False
+        assert service.session.calls == 1
 
     def test_409_reader_busy_never_retried(self, service):
         service.session = ScriptedSession([
@@ -120,7 +120,7 @@ class TestCheckoutRetries:
         result = service.process_payment(_checkout_request())
         assert result.success is False
         assert result.status_code == 503
-        assert service.session.calls == 3
+        assert service.session.calls == 1
 
     def test_429_retried_then_success(self, service):
         service.session = ScriptedSession([
@@ -152,3 +152,10 @@ class TestReaderStatusRetries:
         assert status["online"] is False
         assert status["state"] == "UNKNOWN"
         assert service.session.calls == 2
+
+
+def test_read_timeout_does_not_repeat_checkout(service):
+    service.session = ScriptedSession([requests.exceptions.ReadTimeout("timeout")])
+    result = service.process_payment(_checkout_request())
+    assert result.status_code == 408
+    assert service.session.calls == 1

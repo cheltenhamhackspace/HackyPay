@@ -30,15 +30,6 @@ class SumUpService:
 
     # ----------------------------------------------------------------
     #  Transient-failure retry
-    #  When the reader has been asleep, the first request to SumUp
-    #  often fails (reader-offline 422, connection reset or 5xx) and
-    #  succeeds when repeated seconds later. Retry those cases
-    #  automatically with backoff so the kiosk user doesn't have to
-    #  tap "Try again". Non-transient errors (validation, declined,
-    #  reader busy) are never retried — a retry cannot double-charge
-    #  because the reader takes one transaction at a time and a
-    #  still-active earlier session answers 409, which we keep.
-    # ----------------------------------------------------------------
     _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
     @staticmethod
@@ -59,13 +50,13 @@ class SumUpService:
         self,
         send: Callable[[], requests.Response],
         label: str,
-        retry_offline_reader: bool,
+        checkout: bool,
     ) -> requests.Response:
         """Run a request, retrying transient failures with backoff.
 
-        Retries connection errors/timeouts and 429/5xx always, plus a
+        Only reads retry transport and server errors. Checkout retries 429 or a
         422 whose body says the reader was offline/not ready when
-        retry_offline_reader is set. Raises the final transport error
+        checkout is set. Raises the final transport error
         once retries are exhausted; otherwise returns the last
         response.
         """
@@ -75,7 +66,7 @@ class SumUpService:
                 response = send()
             except (requests.exceptions.ConnectionError,
                     requests.exceptions.Timeout) as e:
-                if attempt >= max_retries:
+                if checkout or attempt >= max_retries:
                     raise
                 logger.warning(
                     f"{label}: transient {type(e).__name__}, "
@@ -84,8 +75,8 @@ class SumUpService:
                 self._backoff(attempt)
                 continue
 
-            retryable = response.status_code in self._RETRYABLE_STATUS_CODES or (
-                retry_offline_reader
+            retryable = response.status_code in ({429} if checkout else self._RETRYABLE_STATUS_CODES) or (
+                checkout
                 and response.status_code == 422
                 and self._offline_reader_body(response)
             )
@@ -148,11 +139,11 @@ class SumUpService:
             response = self._send_with_retries(
                 lambda: self.session.post(
                     self._reader_url("/checkout"),
-                    json=payload,
+                    json=payload, allow_redirects=False,
                     timeout=self.settings.request_timeout,
                 ),
                 label="Checkout request",
-                retry_offline_reader=True,
+                checkout=True,
             )
 
             logger.info(f"SumUp checkout response: HTTP {response.status_code}")
@@ -242,6 +233,15 @@ class SumUpService:
     # ----------------------------------------------------------------
     #  Reader status (real API call)
     # ----------------------------------------------------------------
+    def terminate(self) -> bool:
+        try:
+            response = self.session.post(self._reader_url("/terminate"),
+                                         timeout=self.settings.request_timeout,
+                                         allow_redirects=False)
+            return 200 <= response.status_code < 300
+        except requests.RequestException:
+            return False
+
     def check_reader_status(self) -> Dict[str, Any]:
         try:
             response = self._send_with_retries(
@@ -250,7 +250,7 @@ class SumUpService:
                     timeout=10,
                 ),
                 label="Reader status",
-                retry_offline_reader=False,
+                checkout=False,
             )
 
             if response.status_code == 200:
@@ -306,7 +306,7 @@ class SumUpService:
             response = self._send_with_retries(
                 lambda: self.session.get(url, params=params, timeout=10),
                 label="Transaction lookup",
-                retry_offline_reader=False,
+                checkout=False,
             )
 
             if response.status_code == 404:
@@ -349,6 +349,7 @@ class SumUpService:
                     "found": True,
                     "status": data.get("status"),
                     "transaction_id": data.get("id") or data.get("transaction_id"),
+                    "currency": data.get("currency"),
                     "amount": data.get("amount"),
                 }
 
@@ -359,6 +360,7 @@ class SumUpService:
                         "found": True,
                         "status": tx.get("status"),
                         "transaction_id": tx.get("id") or tx.get("transaction_id"),
+                        "currency": tx.get("currency"),
                         "amount": tx.get("amount"),
                     }
 

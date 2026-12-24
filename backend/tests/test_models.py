@@ -69,10 +69,10 @@ class TestCheckoutRequest:
         with pytest.raises(ValidationError):
             CheckoutRequest(items=items, total_amount=Decimal("5.48"))
 
-    def test_total_within_tolerance(self):
+    def test_one_penny_difference_rejected(self):
         items = [CartItem(item_type="Food", price=Decimal("5.50"))]
-        checkout = CheckoutRequest(items=items, total_amount=Decimal("5.51"))
-        assert checkout.total_amount == Decimal("5.51")
+        with pytest.raises(ValidationError):
+            CheckoutRequest(items=items, total_amount=Decimal("5.51"))
 
     def test_empty_items_rejected(self):
         with pytest.raises(ValidationError):
