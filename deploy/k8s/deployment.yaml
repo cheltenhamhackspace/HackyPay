@@ -33,7 +33,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hackypay
-          image: ghcr.io/cheltenhamhackspace/hackypay:1.4.0
+          image: ghcr.io/cheltenhamhackspace/hackypay:1.5.0
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
