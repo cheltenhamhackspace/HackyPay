@@ -7,7 +7,7 @@ A web-based self-checkout system for Cheltenham Hackspace, using the SumUp reade
 - 🔒 Credentials never exposed to the frontend; server-side price-limit enforcement
 - 📱 Kiosk UI targeted at the 7" Pi touch display (720×1280), fully offline (self-hosted brand font, no CDNs)
 - 🛒 Shopping cart with on-screen keypad
-- 💳 SumUp card reader integration with reader-state polling
+- 💳 SumUp card reader integration with transaction verification and a persistent SQLite journal
 - 🎨 Cheltenham Hackspace branding (Hack Yellow `#FED202` / Ink / Paper)
 - 🔧 FastAPI + Pydantic v2, managed with [uv](https://docs.astral.sh/uv/)
 
@@ -34,6 +34,54 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 The backend serves the kiosk UI at `http://127.0.0.1:8000/` — no separate frontend server needed.
+
+## Payment reliability in v1.4
+
+Run one server process and one kiosk per reader. Upgrade the UI and backend together
+with the reader idle, then refresh Chromium. Keep browser storage enabled. The kiosk
+saves the current attempt ID and cart locally until it knows the result. Refreshing
+resumes checks. SumUp connectivity is required for payments.
+
+The backend stores attempts, cart details, amounts in pence, timestamps and references
+in `PAYMENT_DB` (default `payments.sqlite3` in the working directory). Containers use
+`/app/data/payments.sqlite3`. Compose preserves this in the payments volume. Kubernetes
+requires a writable ReadWriteOnce volume with SQLite locking support and a default storage
+class or a provisioned claim. Keep this journal across upgrades and restarts. Removing
+or replacing it loses the record of outstanding payments.
+
+A checkout response acknowledges submission. Only a matching successful GBP transaction
+with the expected amount and a transaction ID completes payment automatically.
+[Reader cancellation](https://developer.sumup.com/api/readers/terminate-checkout/) is
+asynchronous. If the transaction cannot be confirmed, the kiosk blocks further payments.
+Closing the browser does not cancel a reader checkout.
+
+### Resolving an outstanding payment
+
+Take the kiosk out of use, stop the backend and check the physical reader and the
+merchant transaction history. Match the time, amount and references. If the outcome
+is uncertain, leave it pending. Once the reader is idle and the outcome is confirmed,
+run the relevant commands from `backend/` against the same journal as the server.
+
+```bash
+uv run python -m app.payments
+# Only for a confirmed charge
+uv run python -m app.payments --resolve ATTEMPT_UUID --outcome SUCCESSFUL --transaction SUMUP_TRANSACTION_ID
+# Only after confirming no payment was taken
+uv run python -m app.payments --resolve ATTEMPT_UUID --outcome CANCELLED
+```
+
+For Compose, stop the service and use
+`docker compose run --rm --no-deps --entrypoint /app/.venv/bin/python hackypay -m app.payments`
+with the same options. Restart the service and refresh the kiosk. Manual resolution
+updates the journal only. It does not send a payment, refund or cancellation to SumUp.
+
+### Testing without hardware
+
+From `backend/`, run `uv run python -m tests.reader` and visit
+[the local simulator](http://127.0.0.1:8014). It uses a temporary journal and simulates
+two pending checks before confirmation. Try cancelling while pending, or start it with
+`SIM_OUTCOME=FAILED` to simulate a decline. Run `uv run pytest -q` and
+`node tests/payment-ui.test.cjs` for the automated suites.
 
 ## Kiosk (Raspberry Pi Touch Display 2)
 
@@ -127,12 +175,13 @@ Images are built automatically by GitHub CI (`.github/workflows/container-image.
 
 > GHCR packages are **private by default** — either flip the package to public in GitHub → Packages settings, or create an `imagePullSecret` (the Deployment has a commented `imagePullSecrets` block ready for it).
 
-The manifests in `deploy/k8s/` are pinned to the current release image (`:1.0.0` — bumped with each release, see [Releasing](#releasing)). Plain manifests: Namespace, Secret (SumUp credentials), ConfigMap (items config + CORS), Deployment (1 replica — the rate limiter and the single physical reader are singletons; probes on `/api/health`; non-root, read-only root FS), Service (ClusterIP, with a NodePort variant commented in for LAN kiosk access).
+The manifests in `deploy/k8s/` are pinned to the current release image (bumped with each release, see [Releasing](#releasing)). Plain manifests: Namespace, Secret (SumUp credentials), ConfigMap (items config + CORS), Deployment (1 replica — the rate limiter and the single physical reader are singletons; probes on `/api/health`; non-root, read-only root FS), Service (ClusterIP, with a NodePort variant commented in for LAN kiosk access).
 
 ```bash
 kubectl apply -f deploy/k8s/namespace.yaml
 kubectl apply -f deploy/k8s/secret.yaml     # or create the real secret via kubectl create secret
 kubectl apply -f deploy/k8s/configmap.yaml
+kubectl apply -f deploy/k8s/payments.yaml
 kubectl apply -f deploy/k8s/deployment.yaml
 kubectl apply -f deploy/k8s/service.yaml
 ```

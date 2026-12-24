@@ -1,3 +1,4 @@
+from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import List, Optional
 from decimal import Decimal
@@ -26,6 +27,7 @@ class CartItem(BaseModel):
         return v
 
 class CheckoutRequest(BaseModel):
+    attempt_id: UUID = Field(default_factory=uuid4)
     items: List[CartItem] = Field(..., min_length=1, max_length=50)
     total_amount: Decimal = Field(..., gt=0, le=9999.99)
     description: Optional[str] = Field(None, max_length=500)
@@ -40,11 +42,12 @@ class CheckoutRequest(BaseModel):
     @model_validator(mode='after')
     def validate_total(self):
         calculated_total = sum(item.price * item.quantity for item in self.items)
-        if abs(calculated_total - self.total_amount) > Decimal('0.01'):
+        if calculated_total != self.total_amount:
             raise ValueError('Total amount does not match sum of items')
         return self
 
 class PaymentResponse(BaseModel):
+    attempt_id: Optional[str] = None
     success: bool
     transaction_id: Optional[str] = None
     client_transaction_id: Optional[str] = None
@@ -68,7 +71,7 @@ class TransactionStatusResponse(BaseModel):
 class HealthCheck(BaseModel):
     status: str
     timestamp: str
-    version: str = "1.0.0"
+    version: str = "1.4.0"
 
 class ErrorResponse(BaseModel):
     error: str

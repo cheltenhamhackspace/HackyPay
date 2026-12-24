@@ -211,3 +211,5 @@ __marimo__/
 
 # Local tooling / scratch files
 .omo/
+
+**/payments.sqlite3*

@@ -11,6 +11,8 @@ spec:
   # card reader are singletons. Scaling out needs Redis-backed rate limiting
   # and per-reader routing first.
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: hackypay
@@ -35,8 +37,6 @@ spec:
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
-            # The app only reads its files at runtime; the one write path
-            # (items config) is guarded and read-only-mounted in k8s anyway.
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
@@ -49,6 +49,8 @@ spec:
             - configMapRef:
                 name: hackypay-config
           volumeMounts:
+            - name: payments
+              mountPath: /app/data
             - name: items-config
               mountPath: /app/items_config.json
               subPath: items_config.json
@@ -79,6 +81,9 @@ spec:
       # imagePullSecrets:
       #   - name: ghcr-pull
       volumes:
+        - name: payments
+          persistentVolumeClaim:
+            claimName: hackypay-payments
         - name: items-config
           configMap:
             name: hackypay-config

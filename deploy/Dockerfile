@@ -31,6 +31,7 @@ WORKDIR /app
 # from /app/app via PYTHONPATH in the runtime stage.
 COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-install-project --no-dev
+RUN mkdir /app/data
 
 # ------------------------------------------------------------------
 
@@ -52,6 +53,8 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY --from=builder --chown=65532:65532 /app/.venv /app/.venv
+COPY --from=builder --chown=65532:65532 /app/data /app/data
+ENV PAYMENT_DB=/app/data/payments.sqlite3
 COPY --chown=65532:65532 backend/app /app/app
 COPY --chown=65532:65532 backend/items_config.json /app/items_config.json
 COPY --chown=65532:65532 frontend /app/frontend

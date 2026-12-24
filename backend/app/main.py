@@ -10,12 +10,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import payments
 from .security import (
     get_secure_logger, create_safe_error_response,
     sanitize_request_for_logging, add_security_headers,
@@ -59,6 +61,8 @@ async def lifespan(app: FastAPI):
         logger.error("Failed to initialize SumUp service")
         raise
 
+    with payments.journal():
+        pass  # Verify persistent storage before accepting checkouts.
     yield
 
     logger.info("HackyPay Self Checkout API shutting down...")
@@ -67,7 +71,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="HackyPay Self Checkout API",
     description="Secure SumUp-based self checkout system",
-    version="1.0.0",
+    version="1.4.0",
     lifespan=lifespan,
     # Don't publish the API schema to the LAN on a production kiosk
     docs_url="/docs" if settings.debug else None,
@@ -189,7 +193,7 @@ async def health_check():
     )
 
 @app.get("/api/reader/status", response_model=ReaderStatus)
-async def get_reader_status(sumup_service: SumUpService = Depends(get_sumup_service)):
+def get_reader_status(sumup_service: SumUpService = Depends(get_sumup_service)):
     """Get SumUp reader status"""
     try:
         status_data = sumup_service.check_reader_status()
@@ -206,7 +210,7 @@ async def get_reader_status(sumup_service: SumUpService = Depends(get_sumup_serv
 
 
 @app.get("/api/transaction/{client_transaction_id}/status", response_model=TransactionStatusResponse)
-async def get_transaction_status(
+def get_transaction_status(
     client_transaction_id: str,
     sumup_service: SumUpService = Depends(get_sumup_service),
 ):
@@ -261,8 +265,20 @@ async def validate_cart(items: list[CartItem]):
             detail="Error validating cart"
         )
 
+
+
+@app.post("/api/checkout/{attempt_id}/check")
+def check_payment(attempt_id: UUID, service: SumUpService = Depends(get_sumup_service)):
+    return payments.check(str(attempt_id), service)
+
+
+@app.post("/api/checkout/{attempt_id}/cancel")
+def cancel_payment(attempt_id: UUID, service: SumUpService = Depends(get_sumup_service)):
+    return payments.cancel(str(attempt_id), service)
+
+
 @app.post("/api/checkout", response_model=PaymentResponse)
-async def process_checkout(
+def process_checkout(
     checkout_request: CheckoutRequest,
     sumup_service: SumUpService = Depends(get_sumup_service),
     items_service: ItemsService = Depends(get_items_service),
@@ -304,22 +320,13 @@ async def process_checkout(
 
         logger.info(f"Processing checkout for £{checkout_request.total_amount:.2f}")
 
-        # Process payment through SumUp service
-        payment_result = sumup_service.process_payment(checkout_request)
-
-        # Log the result
-        if payment_result.success:
-            logger.info(f"Payment successful - Transaction ID: {payment_result.transaction_id}")
-        else:
-            logger.warning(f"Payment failed - {payment_result.message}")
-
-        return payment_result
+        return payments.submit(checkout_request, sumup_service)
 
     except Exception as e:
         logger.error(f"Error processing checkout: {e}")
         return PaymentResponse(
             success=False,
-            message="System error occurred during checkout. Please try again.",
+            message="Payment unverified. Ask for assistance.",
             status_code=500
         )
 
