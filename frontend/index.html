@@ -40,6 +40,7 @@
                 <div class="items-panel">
                     <div class="panel-header">
                         <h2>Select Item Type</h2>
+                        <button id="readerBadge" title="Tap to check the card reader">Checking reader…</button>
                     </div>
 
                     <div class="item-types-grid" id="itemTypesGrid">
@@ -157,10 +158,11 @@
 
             <div class="modal-body">
                 <div class="price-input-section">
-                    <label for="priceInput">Enter Price</label>
+                    <label id="priceLabel">Enter price</label>
                     <div class="price-display" id="priceDisplay">£0.00</div>
                 </div>
 
+                <div id="presets"></div>
                 <div class="keypad">
                     <button class="keypad-btn" data-digit="1">1</button>
                     <button class="keypad-btn" data-digit="2">2</button>
@@ -184,6 +186,11 @@
         </div>
     </div>
 
+    <dialog id="idleWarning" aria-labelledby="idleTitle">
+        <h2 id="idleTitle">Still shopping?</h2>
+        <p>Your cart will clear in <span id="idleCountdown">15</span> seconds.</p>
+        <button class="modal-btn add-btn" id="keepShopping">Keep shopping</button>
+    </dialog>
     <script src="js/app.js"></script>
 </body>
 </html>

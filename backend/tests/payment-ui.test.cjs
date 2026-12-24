@@ -60,3 +60,30 @@ test('resume only checks and a cancellation request waits for the final result',
     assert.equal(app.result, false);
     assert.deepEqual(urls.map(url => url.split('/').pop()), ['check','cancel','check']);
 });
+
+test('idle expiry clears a cart only after checkout has finished', () => {
+    const app = kiosk();
+    let cleared = false;
+    Object.assign(app, {
+        _checkoutActive: true, lastActivity: Date.now() - 121000,
+        idleWarning: {close() {}}, closeModal() {}, showToast() {},
+        updateCartDisplay() { cleared = true; }
+    });
+    app.checkIdle();
+    assert.equal(app.cart.length, 1);
+    app._checkoutActive = false;
+    app.checkIdle();
+    assert.equal(cleared, true);
+    assert.equal(app.cart.length, 0);
+});
+
+test('measured prices round per item before multiplying quantity', () => {
+    const app = kiosk();
+    app.currentItemType = {pricing: {mode: 'duration', rate_pence: 100}};
+    assert.equal(app.pence(10), 17);
+    app.cart = [{price: 0.17, quantity: 3}, {price: 0.10, quantity: 2}];
+    assert.equal(app.itemCount(), 5);
+    assert.equal(app.cartTotalPence(), 71);
+    app.currentItemType.pricing = {mode: 'weight', rate_pence: 3};
+    assert.equal(app.pence(20), 60);
+});

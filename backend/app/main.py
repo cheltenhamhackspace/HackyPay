@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="HackyPay Self Checkout API",
     description="Secure SumUp-based self checkout system",
-    version="1.4.0",
+    version="1.5.0",
     lifespan=lifespan,
     # Don't publish the API schema to the LAN on a production kiosk
     docs_url="/docs" if settings.debug else None,
@@ -298,6 +298,11 @@ def process_checkout(
                     message=f"'{item.item_type}' is not an available item.",
                     status_code=400,
                 )
+            if not items_service.get_item_type_by_name(item.item_type).accepts(item):
+                return PaymentResponse(
+                    success=False, message="Price has changed. Reload and select the item again.",
+                    status_code=400,
+                )
             if item.price > max_price:
                 return PaymentResponse(
                     success=False,
@@ -341,7 +346,8 @@ async def get_item_types(items_service: ItemsService = Depends(get_items_service
                     "id": item.id,
                     "name": item.name,
                     "icon": item.icon,
-                    "description": item.description
+                    "description": item.description,
+                    "pricing": item.pricing.model_dump()
                 }
                 for item in enabled_items
             ],

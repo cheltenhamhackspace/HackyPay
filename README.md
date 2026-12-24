@@ -35,6 +35,16 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 The backend serves the kiosk UI at `http://127.0.0.1:8000/` — no separate frontend server needed.
 
+## Kiosk controls in v1.5
+
+Choose a price shortcut or use the keypad. In the cart, tap **Edit** to change a
+price or measurement and **+** or **−** to adjust quantity. Tap the reader indicator
+to refresh its status. Abandoned carts clear after a two-minute timeout with a
+15-second warning. Active payments are exempt.
+
+See [kiosk pricing](CONFIGURATION.md#kiosk-pricing-in-v15) for fixed prices,
+hourly and per-gram rates, price shortcuts and the idle timeout.
+
 ## Payment reliability in v1.4
 
 Run one server process and one kiosk per reader. Upgrade the UI and backend together

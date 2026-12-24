@@ -1,7 +1,32 @@
 from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, field_validator, model_validator
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional
 from decimal import Decimal
+
+PositiveUnit = Annotated[int, Field(strict=True, ge=1, le=99999)]
+
+
+class ManualPrice(BaseModel, extra="forbid"):
+    mode: Literal["manual"] = "manual"
+    presets: list[PositiveUnit] = Field(default_factory=lambda: [100, 200, 500], max_length=4)
+
+
+class FixedPrice(BaseModel, extra="forbid"):
+    mode: Literal["fixed"]
+    price_pence: PositiveUnit
+
+
+class MeasuredPrice(BaseModel, extra="forbid"):
+    mode: Literal["duration", "weight"]
+    rate_pence: PositiveUnit
+    presets: list[PositiveUnit] = Field(default_factory=list, max_length=4)
+
+    def price_pence(self, units: int) -> int:
+        # Minutes billed at the hourly rate, rounded half up to the penny.
+        if self.mode == "duration":
+            return (units * self.rate_pence + 30) // 60
+        return units * self.rate_pence
+
 
 class ItemTypeConfig(BaseModel):
     id: str
@@ -9,14 +34,38 @@ class ItemTypeConfig(BaseModel):
     icon: str
     description: str
     enabled: bool
+    pricing: ManualPrice | FixedPrice | MeasuredPrice = Field(
+        default_factory=ManualPrice, discriminator="mode"
+    )
+
+    def accepts(self, item: "CartItem") -> bool:
+        pricing = self.pricing
+        if isinstance(pricing, MeasuredPrice):
+            return item.units is not None and item.price * 100 == pricing.price_pence(item.units)
+        if item.units is not None:
+            return False
+        return isinstance(pricing, ManualPrice) or item.price * 100 == pricing.price_pence
+
 
 class ItemsConfig(BaseModel):
     item_types: List[ItemTypeConfig]
     settings: dict
 
+    @model_validator(mode="after")
+    def validate_catalogue(self):
+        names = [item.name for item in self.item_types]
+        if len(set(names)) != len(names):
+            raise ValueError("Item names must be unique for checkout")
+        timeout = self.settings.get("idle_seconds", 120)
+        if type(timeout) is not int or not 30 <= timeout <= 3600:
+            raise ValueError("idle_seconds must be an integer from 30 to 3600")
+        return self
+
+
 class CartItem(BaseModel):
     item_type: str = Field(..., min_length=1, max_length=100)
     price: Decimal = Field(..., gt=0, le=999.99, description="Price in GBP")
+    units: PositiveUnit | None = None
     quantity: int = Field(default=1, gt=0, le=100)
 
     @field_validator('price')
@@ -71,7 +120,7 @@ class TransactionStatusResponse(BaseModel):
 class HealthCheck(BaseModel):
     status: str
     timestamp: str
-    version: str = "1.4.0"
+    version: str = "1.5.0"
 
 class ErrorResponse(BaseModel):
     error: str

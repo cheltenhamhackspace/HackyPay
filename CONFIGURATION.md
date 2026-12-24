@@ -38,6 +38,38 @@ The item types are configured in: `backend/items_config.json`
 - **description**: Tooltip text shown when hovering over the button
 - **enabled**: `true` to show the item, `false` to hide it
 
+### Kiosk pricing in v1.5
+
+Each item type can include a `pricing` object. Existing categories keep manual entry
+with £1, £2 and £5 shortcuts. A shortcut fills the keypad and the customer confirms
+the price before adding the item. Use an empty list to hide shortcuts.
+
+| Mode | Example pricing object | How the price is set |
+|---|---|---|
+| Manual | `{"mode":"manual","presets":[50,100,200]}` | 50p, £1 or £2 shortcuts plus manual entry |
+| Fixed | `{"mode":"fixed","price_pence":250}` | £2.50 per item |
+| Duration | `{"mode":"duration","rate_pence":1200,"presets":[15,30,60]}` | £12 per hour, entered in whole minutes |
+| Weight | `{"mode":"weight","rate_pence":4,"presets":[10,25,50]}` | 4p per gram, entered in whole grams |
+
+These are examples. Rates, preset values and measured amounts must be positive
+integers up to 99,999. Set up to four shortcuts. Duration charges round to the
+nearest penny per item, with half pennies rounded up. A charge must be at least
+one penny. Quantity multiplies the rounded price. Checkout accepts up to 50
+lines and 100 units of each line. Item names must be unique.
+
+The checkout API expects `units` for duration and weight lines (minutes or grams).
+It checks each submitted price against the configuration. Reload the kiosk after
+changing rates. The reader badge refreshes every 30 seconds while browsing and
+can be tapped to refresh manually. An unknown status leaves checkout available.
+
+### Idle carts
+
+Set `idle_seconds` in the top-level `settings` object to an integer from 30 to
+3600. The default is 120 seconds, including a 15-second warning. Tap **Keep
+shopping** to reset the timer. While a payment is outstanding, the kiosk keeps
+the cart and continues checking the result.
+
+
 ### Example Configuration
 
 ```json
@@ -108,8 +140,8 @@ To temporarily disable an item type without deleting it:
 
 ### Available Settings
 
-- **max_price**: Maximum price allowed per item (default: 999.99)
-- **min_price**: Minimum price allowed per item (default: 0.01)
+- **max_price**: Maximum price per item and checkout (default: 999.99)
+- **min_price**: Minimum checkout total (default: 0.01)
 - **currency**: Currency code (default: "GBP")
 - **currency_symbol**: Symbol displayed in the interface (default: "£")
 - **decimal_places**: Number of decimal places for prices (default: 2)
