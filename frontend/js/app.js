@@ -3,7 +3,7 @@ class HackyPayApp {
         this.apiBaseUrl = '/api';
         this.cart = [];
         this.currentItemType = null;
-        this.currentPrice = '0.00';
+        this.entry = '';
 
         // Screen state machine: 'items' | 'cart' | 'payment' | 'done'
         this.currentScreen = 'items';
@@ -14,6 +14,10 @@ class HackyPayApp {
 
         this.initializeElements();
         this.bindEvents();
+        this.setupIdleTimer();
+        this.readerBadge = document.getElementById('readerBadge');
+        this.readerBadge.onclick = () => this.checkReader();
+        setInterval(() => this.checkReader(), 30000);
         this.loadItemTypes();
         this.checkSystemHealth();
         this.verifyBrandFont();
@@ -25,6 +29,7 @@ class HackyPayApp {
             this._trackPayment(request, false);
         }
 
+        this.checkReader();
         this.log('System initialized');
     }
 
@@ -141,6 +146,7 @@ class HackyPayApp {
 
         // Keyboard support
         document.addEventListener('keydown', (e) => {
+            if (this.idleWarning.open) return;
             if (this.itemModal.classList.contains('active')) {
                 if (e.key >= '0' && e.key <= '9') {
                     this.addDigit(e.key);
@@ -172,6 +178,7 @@ class HackyPayApp {
             this._clearDoneTimer();
         }
 
+        this.hideToast();
         this.currentScreen = name;
         document.body.dataset.screen = name;
         for (const [key, el] of Object.entries(this.screens)) {
@@ -190,6 +197,62 @@ class HackyPayApp {
     // ------------------------------------------------------------
     // Backend: item types + health
     // ------------------------------------------------------------
+    async checkReader() {
+        if (this.checkingReader || this._checkoutActive || document.hidden) return;
+        this.checkingReader = true;
+        let label = 'Reader unknown';
+        try {
+            const response = await fetch(this.apiBaseUrl + '/reader/status', {
+                signal: AbortSignal.timeout(12000)
+            });
+            if (response.ok) {
+                const reader = await response.json();
+                if (reader.online) label = reader.state === 'IDLE' ? 'Reader ready' : 'Reader busy';
+                else if (reader.state !== 'UNKNOWN') label = 'Reader offline';
+            }
+        } catch {
+            // A failed status query does not establish whether checkout is possible.
+        } finally {
+            this.readerBadge.textContent = label;
+            this.readerBadge.classList.toggle('ready', label === 'Reader ready');
+            this.checkingReader = false;
+        }
+    }
+
+    setupIdleTimer() {
+        this.idleWarning = document.getElementById('idleWarning');
+        this.lastActivity = Date.now();
+        const reset = () => { this.lastActivity = Date.now(); };
+        for (const event of ['pointerdown', 'keydown', 'wheel']) {
+            document.addEventListener(event, () => {
+                if (!this.idleWarning.open) reset();
+            }, { passive: true });
+        }
+        document.getElementById('keepShopping').onclick = () => {
+            reset();
+            this.idleWarning.close();
+        };
+        this.idleWarning.oncancel = reset;
+        setInterval(() => this.checkIdle(), 1000);
+    }
+
+    checkIdle() {
+        if (this._checkoutActive || (!this.cart.length && !this.currentItemType)) return;
+        const remaining = (this.settings?.idle_seconds ?? 120) -
+            Math.floor((Date.now() - this.lastActivity) / 1000);
+        if (remaining <= 0) {
+            this.idleWarning.close();
+            this.closeModal();
+            this.cart = [];
+            this.updateCartDisplay();
+            this.showScreen('items');
+            this.showToast('Session ended due to inactivity');
+        } else if (remaining <= 15) {
+            document.getElementById('idleCountdown').textContent = remaining;
+            if (!this.idleWarning.open) this.idleWarning.showModal();
+        }
+    }
+
     async loadItemTypes() {
         try {
             const response = await fetch(`${this.apiBaseUrl}/item-types`);
@@ -251,9 +314,12 @@ class HackyPayApp {
     // ------------------------------------------------------------
     // Price entry modal (full-screen keypad on the kiosk)
     // ------------------------------------------------------------
-    selectItemType(itemType) {
+    selectItemType(itemType, index = null) {
+        if (!itemType || this._checkoutActive) return;
+        this.hideToast();
+        this.editIndex = index;
         this.currentItemType = itemType;
-        this.currentPrice = '0.00';
+        this.entry = '';
         // Item data comes from the API — build with textContent (XSS-safe)
         this.modalItemType.textContent = '';
         const itemHeader = document.createElement('div');
@@ -271,7 +337,38 @@ class HackyPayApp {
         itemDescription.textContent = itemType.description;
         this.modalItemType.appendChild(itemHeader);
         this.modalItemType.appendChild(itemDescription);
-        this.priceDisplay.textContent = '£0.00';
+        const pricing = itemType.pricing;
+        const fixed = pricing.mode === 'fixed';
+        const manual = pricing.mode === 'manual';
+        this.unit = pricing.mode === 'duration' ? 'min' : 'g';
+        const rate = pricing.mode === 'duration' ? 'hour' : 'gram';
+        document.getElementById('priceLabel').textContent = fixed ? 'Fixed price' :
+            manual ? 'Enter price' : 'Enter ' + (this.unit === 'min' ? 'minutes' : 'grams') +
+                ' · £' + (pricing.rate_pence / 100).toFixed(2) + ' per ' + rate;
+        this.itemModal.querySelector('.keypad').hidden = fixed;
+        this.itemModal.classList.toggle('fixed-price', fixed);
+        this.itemModal.querySelector('[data-digit="."]').disabled = !manual;
+        const presets = document.getElementById('presets');
+        presets.replaceChildren();
+        for (const value of pricing.presets || []) {
+            const amount = manual ? value : this.pence(value);
+            if (!amount || amount > Math.round((this.settings.max_price ?? 999.99) * 100)) continue;
+            const button = document.createElement('button');
+            button.textContent = manual ? '£' + (value / 100).toFixed(2) : value + ' ' + this.unit;
+            button.onclick = () => {
+                this.entry = manual ? (value / 100).toFixed(2) : String(value);
+                this.replaceEntry = true;
+                this.updatePriceDisplay();
+            };
+            presets.appendChild(button);
+        }
+        this.modalAdd.textContent = index === null ? 'Add to Cart' : 'Save changes';
+        if (index !== null) {
+            const item = this.cart[index];
+            this.entry = String(item.units ?? item.price);
+        }
+        this.replaceEntry = true;
+        this.updatePriceDisplay();
         this.showModal();
         this.log(`Selected item type: ${itemType.name}`);
     }
@@ -285,90 +382,69 @@ class HackyPayApp {
         this.itemModal.classList.remove('active');
         document.body.style.overflow = '';
         this.currentItemType = null;
-        this.currentPrice = '0.00';
+        this.entry = '';
+    }
+
+    pence(value) {
+        const pricing = this.currentItemType.pricing;
+        switch (pricing.mode) {
+            case 'fixed': return pricing.price_pence;
+            case 'duration': return Math.round(value * pricing.rate_pence / 60);
+            case 'weight': return value * pricing.rate_pence;
+            case 'manual': return Math.round(value * 100);
+        }
     }
 
     addDigit(digit) {
-        if (digit === '.') {
-            if (!this.currentPrice.includes('.')) {
-                if (this.currentPrice === '0.00') {
-                    this.currentPrice = '0.';
-                } else {
-                    this.currentPrice += '.';
-                }
-            }
-        } else {
-            if (this.currentPrice === '0.00') {
-                this.currentPrice = digit;
-            } else if (this.currentPrice.includes('.')) {
-                const parts = this.currentPrice.split('.');
-                if (parts[1].length < 2) {
-                    this.currentPrice += digit;
-                }
-            } else {
-                if (this.currentPrice.length < 6) {
-                    this.currentPrice += digit;
-                }
-            }
-        }
-
+        const mode = this.currentItemType.pricing.mode;
+        if (mode === 'fixed' || (digit === '.' && mode !== 'manual')) return;
+        const input = this.replaceEntry ? '' : this.entry;
+        const next = input === '' && digit === '.' ? '0.' : input + digit;
+        const valid = mode === 'manual' ? /^\d{1,3}(\.\d{0,2})?$/ : /^\d{1,5}$/;
+        if (!valid.test(next)) return;
+        this.replaceEntry = false;
+        this.entry = next;
         this.updatePriceDisplay();
     }
 
     clearPrice() {
-        this.currentPrice = '0.00';
+        this.entry = '';
         this.updatePriceDisplay();
     }
 
     updatePriceDisplay() {
-        let displayPrice = this.currentPrice;
-
-        // Format the price for display
-        if (displayPrice.includes('.')) {
-            const parts = displayPrice.split('.');
-            if (parts[1].length === 0) {
-                displayPrice = parts[0] + '.';
-            } else if (parts[1].length === 1) {
-                displayPrice = parts[0] + '.' + parts[1];
-            } else {
-                displayPrice = parts[0] + '.' + parts[1].substring(0, 2);
-            }
-        } else {
-            displayPrice = displayPrice;
-        }
-
-        this.priceDisplay.textContent = `£${displayPrice}`;
+        const measured = ['duration', 'weight'].includes(this.currentItemType.pricing.mode);
+        const value = Number(this.entry);
+        this.priceDisplay.classList.toggle('measured', measured);
+        const price = this.pence(value);
+        const over = price > Math.round((this.settings.max_price ?? 999.99) * 100);
+        this.priceDisplay.textContent = (measured ? value + ' ' + this.unit + ' = ' : '') +
+            (over ? 'Over limit' : '£' + (price / 100).toFixed(2));
+        this.modalAdd.disabled = !price || over;
     }
 
-    // ------------------------------------------------------------
-    // Cart
-    // ------------------------------------------------------------
-    async addItemToCart() {
-        const price = parseFloat(this.currentPrice);
-        const maxPrice = this.settings?.max_price || 49.99;
-
-        if (isNaN(price) || price <= 0) {
-            this.showToast('Please enter a valid price greater than £0.00', 'error');
+    addItemToCart() {
+        if (!this.currentItemType || this._checkoutActive) return;
+        const price = this.pence(Number(this.entry)) / 100;
+        const max = this.settings.max_price ?? 999.99;
+        if (!price || price > max) {
+            this.showToast('Enter an amount from £0.01 to £' + max.toFixed(2), 'error');
             return;
         }
-
-        if (price > maxPrice) {
-            this.showToast(`Maximum price is £${maxPrice.toFixed(2)}`, 'error');
+        if (this.editIndex === null && this.cart.length >= 50) {
+            this.showToast('Maximum of 50 cart lines', 'error');
             return;
         }
-
-        const item = {
-            item_type: this.currentItemType.name,
-            price: price,
-            quantity: 1
-        };
-
-        this.cart.push(item);
+        const index = this.editIndex ?? this.cart.length;
+        const item = { item_type: this.currentItemType.name, price,
+            quantity: this.cart[index]?.quantity ?? 1 };
+        if (['duration', 'weight'].includes(this.currentItemType.pricing.mode)) {
+            item.units = Number(this.entry);
+        }
+        this.cart[index] = item;
         this.updateCartDisplay();
         this.closeModal();
-
-        this.log(`Added ${item.item_type}: £${price.toFixed(2)}`, 'success');
-        this.setStatus(`Added ${item.item_type} (£${price.toFixed(2)}) to cart`);
+        this.showToast(this.editIndex === null ? 'Added ' + item.item_type : 'Changes saved', 'success');
     }
 
     removeItemFromCart(index) {
@@ -392,9 +468,17 @@ class HackyPayApp {
         this.setStatus('Cart cleared');
     }
 
+    itemCount() {
+        return this.cart.reduce((n, item) => n + item.quantity, 0);
+    }
+
+    cartTotalPence() {
+        return this.cart.reduce((sum, item) => sum + Math.round(item.price * 100) * item.quantity, 0);
+    }
+
     updateCartDisplay() {
-        const count = this.cart.length;
-        const total = this.cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+        const count = this.itemCount();
+        const total = this.cartTotalPence() / 100;
 
         // Cart screen list (item names come from the API — textContent, XSS-safe)
         this.cartItems.textContent = '';
@@ -422,6 +506,13 @@ class HackyPayApp {
                 const price = document.createElement('div');
                 price.className = 'cart-item-price';
                 price.textContent = `£${item.price.toFixed(2)}`;
+                const type = this.itemTypes?.find(t => t.name === item.item_type);
+                if (item.units) price.textContent = item.units +
+                    (type?.pricing.mode === 'duration' ? ' min · ' : ' g · ') + price.textContent;
+                if (item.quantity > 1) {
+                    price.textContent += ' × ' + item.quantity + ' = £' +
+                        (item.price * item.quantity).toFixed(2);
+                }
                 info.appendChild(name);
                 info.appendChild(price);
 
@@ -432,6 +523,27 @@ class HackyPayApp {
                 removeBtn.addEventListener('click', () => this.removeItemFromCart(index));
 
                 row.appendChild(info);
+                const control = (text, label, action, disabled = false) => {
+                    const button = document.createElement('button');
+                    button.className = 'cart-control';
+                    button.textContent = text;
+                    button.setAttribute('aria-label', label + ' ' + item.item_type);
+                    button.disabled = disabled;
+                    button.onclick = action;
+                    row.appendChild(button);
+                };
+                if (type && type.pricing.mode !== 'fixed') {
+                    control('Edit', 'Edit', () => this.selectItemType(type, index));
+                }
+                const change = delta => {
+                    item.quantity += delta;
+                    this.updateCartDisplay();
+                };
+                control('−', 'Decrease', () => change(-1), item.quantity <= 1);
+                const quantity = document.createElement('span');
+                quantity.textContent = item.quantity;
+                row.appendChild(quantity);
+                control('+', 'Increase', () => change(1), item.quantity >= 100);
                 row.appendChild(removeBtn);
                 this.cartItems.appendChild(row);
             });
@@ -466,10 +578,9 @@ class HackyPayApp {
             return;
         }
 
-        const total = this.cart.reduce((sum, item) =>
-            sum + Math.round(item.price * 100) * item.quantity, 0) / 100;
-        const minTotal = this.settings?.min_price || 1.00;
-        const maxTotal = this.settings?.max_price || 49.99;
+        const total = this.cartTotalPence() / 100;
+        const minTotal = this.settings?.min_price ?? 0.01;
+        const maxTotal = this.settings?.max_price ?? 999.99;
 
         if (total < minTotal) {
             this.showToast(`Minimum total price must be £${minTotal.toFixed(2)}`, 'error');
@@ -507,7 +618,7 @@ class HackyPayApp {
         this._setPaymentPhase('waiting');
         this.payCancelBtn.disabled = true;
         this.payTotal.textContent = '£' + request.total_amount.toFixed(2);
-        this.payItemCount.textContent = this._itemCountText(this.cart.length);
+        this.payItemCount.textContent = this._itemCountText(this.itemCount());
         this._setPayStatus('Checking payment…');
         if (submit) {
             try {
@@ -560,12 +671,14 @@ class HackyPayApp {
     }
 
     _finishCheckout(success, transactionId, message) {
+        this.lastActivity = Date.now();
         localStorage.removeItem('hackypay.payment');
         this._checkoutActive = false;
+        this.checkReader();
         this._resetCheckoutButton();
 
         if (success) {
-            const total = this.cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+            const total = this.cartTotalPence() / 100;
             this.log(`Completed — TX: ${transactionId || 'N/A'}`, 'success');
             this.setStatus(`Payment successful — £${total.toFixed(2)}`);
 

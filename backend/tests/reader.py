@@ -19,6 +19,9 @@ class SimulatedReader:
         return PaymentResponse(success=True, client_transaction_id=self.client,
                                status_code=201, message="Simulation")
 
+    def check_reader_status(self):
+        return dict(reader_id="simulator", online=True, state="IDLE")
+
     def terminate(self):
         self.cancelled = True
         return True
